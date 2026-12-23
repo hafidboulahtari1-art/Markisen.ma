@@ -1,0 +1,1094 @@
+import json
+import os
+import shutil
+import webbrowser
+from datetime import datetime
+from kivy.app import App
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.label import Label
+from kivy.uix.button import Button
+from kivy.uix.textinput import TextInput
+from kivy.uix.image import Image
+from kivy.uix.popup import Popup
+from kivy.graphics import Color, Rectangle, Line
+from kivy.core.window import Window
+from kivy.clock import Clock
+from kivy.metrics import dp
+from kivy.utils import platform
+
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(APP_DIR, "inventory_state.json")
+
+COLOR_ZERO = (1, 1, 1, 1)         # أبيض عندما تكون القيمة 0
+COLOR_POSITIVE = (0.3, 1, 0.5, 1)  # أخضر عندما تكون القيمة 1 فما فوق
+
+GERMAN_WEEKDAYS = {
+    0: "Montag",
+    1: "Dienstag",
+    2: "Mittwoch",
+    3: "Donnerstag",
+    4: "Freitag",
+    5: "Samstag",
+    6: "Sonntag",
+}
+
+
+class BorderedCell(BoxLayout):
+    """خلية بحدود واضحة"""
+
+    def __init__(self, bg_color=(0.08, 0.08, 0.08, 1), border_color=(0.75, 0.75, 0.75, 1), **kwargs):
+        super().__init__(**kwargs)
+        self.bg_color = bg_color
+        self.border_color = border_color
+        with self.canvas.before:
+            Color(*self.bg_color)
+            self.bg_rect = Rectangle(pos=self.pos, size=self.size)
+            Color(*self.border_color)
+            self.border_line = Line(
+                rectangle=(self.x, self.y, self.width, self.height),
+                width=dp(1.3)
+            )
+        self.bind(pos=self._update_canvas, size=self._update_canvas)
+
+    def _update_canvas(self, *args):
+        self.bg_rect.pos = self.pos
+        self.bg_rect.size = self.size
+        self.border_line.rectangle = (self.x, self.y, self.width, self.height)
+
+
+class LongPressButton(Button):
+    """زر يدعم الضغط المطول لتنفيذ إجراء حساس"""
+
+    def __init__(self, on_long_press=None, hold_duration=0.7, **kwargs):
+        super().__init__(**kwargs)
+        self.on_long_press = on_long_press
+        self.hold_duration = hold_duration
+        self._lp_event = None
+        self._triggered = False
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            self._triggered = False
+            self._lp_event = Clock.schedule_once(self._fire_long_press, self.hold_duration)
+            touch.grab(self)
+            return True
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            if self._lp_event:
+                Clock.unschedule(self._lp_event)
+                self._lp_event = None
+            return True
+        return super().on_touch_up(touch)
+
+    def _fire_long_press(self, dt):
+        self._lp_event = None
+        self._triggered = True
+        if callable(self.on_long_press):
+            self.on_long_press()
+
+
+class AutoSumTableApp(App):
+    def _now_de_str(self, dt_obj=None):
+        now = dt_obj or datetime.now()
+        day_name = GERMAN_WEEKDAYS.get(now.weekday(), "")
+        return f"{day_name}, {now.strftime('%d.%m.%Y')} | {now.strftime('%H:%M')}"
+
+    def _get_total_color(self, val):
+        return COLOR_POSITIVE if val >= 1 else COLOR_ZERO
+
+    def _update_total_button(self, row_name, col_key):
+        val = self.totals[row_name][col_key]
+        btn = self.total_buttons[row_name][col_key]
+        btn.text = str(val)
+        btn.color = self._get_total_color(val)
+
+    def _refresh_meta_bar(self):
+        if hasattr(self, "lbl_name_val"):
+            self.lbl_name_val.text = self.name_value.strip()
+        if hasattr(self, "lbl_datetime"):
+            self.lbl_datetime.text = self.last_timestamp
+
+    def _find_logo_path(self):
+        for fname in ("marken_logo.png", "logo.png"):
+            full_path = os.path.join(APP_DIR, fname)
+            if os.path.exists(full_path):
+                return full_path
+            if os.path.exists(fname):
+                return fname
+        return None
+
+    def _init_empty_data(self):
+        self.totals = {
+            r: {c: 0 for c in self.col_keys}
+            for r in self.row_names
+        }
+        self.history = {
+            r: {c: [] for c in self.col_keys}
+            for r in self.row_names
+        }
+        self.name_value = ""
+        self.last_timestamp = self._now_de_str()
+
+    def _save_state(self):
+        data = {
+            "totals": self.totals,
+            "history": self.history,
+            "name_value": self.name_value,
+            "last_timestamp": self.last_timestamp,
+        }
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _load_state(self):
+        self._init_empty_data()
+        if not os.path.exists(STATE_FILE):
+            self.last_timestamp = self._now_de_str()
+            return
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            saved_totals = data.get("totals", {})
+            saved_history = data.get("history", {})
+            saved_name = data.get("name_value", data.get("author_name", ""))
+
+            if isinstance(saved_name, str):
+                self.name_value = saved_name
+
+            self.last_timestamp = self._now_de_str()
+
+            for r in self.row_names:
+                for c in self.col_keys:
+                    val = saved_totals.get(r, {}).get(c, 0)
+                    if isinstance(val, int) and val >= 0:
+                        self.totals[r][c] = val
+                    hist = saved_history.get(r, {}).get(c, [])
+                    if isinstance(hist, list):
+                        self.history[r][c] = [int(x) for x in hist if isinstance(x, int)]
+        except (OSError, ValueError, TypeError):
+            self._init_empty_data()
+            self.last_timestamp = self._now_de_str()
+
+    def _is_tab_a8(self):
+        return max(Window.width, Window.height) >= dp(850) or min(Window.width, Window.height) >= dp(560)
+
+    def _apply_tab_a8_layout(self, *args):
+        if not hasattr(self, "root_box"):
+            return
+
+        is_tab = self._is_tab_a8()
+        is_landscape = Window.width > Window.height
+
+        pad = dp(2)
+        spacing = dp(5 if is_tab else 4)
+        self.root_box.padding = pad
+        self.root_box.spacing = spacing
+
+        full_width = max(Window.width - (pad * 2), dp(320))
+        size_ratio = 0.14 if (is_tab and is_landscape) else (0.16 if is_tab else 0.17)
+        size_col_w = full_width * size_ratio
+        data_col_w = (full_width - size_col_w) / 4.0
+
+        logo_h = dp(200 if is_tab else 145) if hasattr(self, "top_header") else 0
+        meta_h = dp(44 if is_tab else 38)
+        bottom_h = dp(56 if is_tab else 48)
+        header_h = dp(54 if is_tab else 44)
+
+        gaps_count = 3 if logo_h > 0 else 2
+        used_vertical = (pad * 2) + bottom_h + meta_h + (spacing * gaps_count) + logo_h + header_h
+        available_for_rows = max(Window.height - used_vertical, dp(8 * 70))
+        row_h = max(dp(74), available_for_rows / float(len(self.row_names)))
+
+        add_btn_w = dp(44 if is_tab else 30)
+
+        if hasattr(self, "top_header"):
+            self.top_header.width = full_width
+            self.top_header.height = logo_h
+
+        if hasattr(self, "meta_bar"):
+            self.meta_bar.width = full_width
+            self.meta_bar.height = meta_h
+        if hasattr(self, "btn_edit_name"):
+            self.btn_edit_name.font_size = "14.5sp" if is_tab else "12.5sp"
+            self.btn_edit_name.width = dp(82 if is_tab else 68)
+        if hasattr(self, "lbl_name_val"):
+            self.lbl_name_val.font_size = "16sp" if is_tab else "13.5sp"
+            self.lbl_name_val.width = dp(170 if is_tab else 130)
+        if hasattr(self, "lbl_datetime"):
+            self.lbl_datetime.font_size = "17.5sp" if is_tab else "14sp"
+
+        if hasattr(self, "table_container"):
+            self.table_container.width = full_width
+
+        if hasattr(self, "header_grid"):
+            self.header_grid.width = full_width
+            self.header_grid.height = header_h
+
+        for idx, h_cell in enumerate(self.header_cells):
+            h_cell.width = size_col_w if idx == 0 else data_col_w
+
+        for h_lbl in self.header_labels:
+            h_lbl.font_size = "16.5sp" if is_tab else "13sp"
+
+        for r_name in self.row_names:
+            r_grid = self.row_grids[r_name]
+            r_grid.width = full_width
+            r_grid.height = row_h
+
+            self.name_cells[r_name].width = size_col_w
+            self.top_name_labels[r_name].font_size = "23sp" if is_tab else "18.5sp"
+            self.bottom_name_labels[r_name].font_size = "19sp" if is_tab else "16.5sp"
+
+            for c_key in self.col_keys:
+                self.data_cells[r_name][c_key].width = data_col_w
+                self.total_buttons[r_name][c_key].font_size = "25sp" if is_tab else "19sp"
+                self.inputs[r_name][c_key].font_size = "16.5sp" if is_tab else "13sp"
+                self.add_buttons[r_name][c_key].width = add_btn_w
+                self.add_buttons[r_name][c_key].font_size = "21sp" if is_tab else "17sp"
+
+        if hasattr(self, "bottom_bar"):
+            self.bottom_bar.height = bottom_h
+        if hasattr(self, "btn_report"):
+            self.btn_report.font_size = "17.5sp" if is_tab else "14.5sp"
+        if hasattr(self, "btn_reset_all"):
+            self.btn_reset_all.font_size = "18sp" if is_tab else "15sp"
+
+    def build(self):
+        Window.clearcolor = (0.05, 0.05, 0.05, 1)
+
+        self.row_names = [
+            "04 Lieter",
+            "12 Lieter",
+            "16 Lieter",
+            "28 Lieter",
+            "56 Lieter",
+            "96 Lieter",
+            "Half Pallet",
+            "Full Pallet",
+        ]
+        self.row_display_lines = {
+            "04 Lieter": ("04", "Lieter"),
+            "12 Lieter": ("12", "Lieter"),
+            "16 Lieter": ("16", "Lieter"),
+            "28 Lieter": ("28", "Lieter"),
+            "56 Lieter": ("56", "Lieter"),
+            "96 Lieter": ("96", "Lieter"),
+            "Half Pallet": ("Half", "Pallet"),
+            "Full Pallet": ("Full", "Pallet"),
+        }
+        self.col_keys = ["credo", "tcs4", "tcs20m", "tcs22"]
+        self.headers = ["Size", "Credo Boxen", "T'cs-S4", "T'cs-20M", "T'cs-S22"]
+
+        self._load_state()
+
+        self.inputs = {}
+        self.add_buttons = {}
+        self.total_buttons = {}
+        self.row_grids = {}
+        self.name_cells = {}
+        self.top_name_labels = {}
+        self.bottom_name_labels = {}
+        self.data_cells = {}
+        self.header_cells = []
+        self.header_labels = []
+
+        self.root_box = BoxLayout(orientation="vertical", padding=dp(2), spacing=dp(5))
+
+        logo_path = self._find_logo_path()
+        if logo_path:
+            self.top_header = BoxLayout(
+                orientation="horizontal",
+                size_hint=(None, None),
+                width=Window.width,
+                height=dp(200),
+                padding=[0, 0, 0, 0]
+            )
+            logo_img = Image(
+                source=logo_path,
+                size_hint=(1, 1),
+                allow_stretch=True,
+                keep_ratio=False
+            )
+            self.top_header.add_widget(logo_img)
+            self.root_box.add_widget(self.top_header)
+
+        self.meta_bar = BorderedCell(
+            bg_color=(0.11, 0.11, 0.13, 1),
+            border_color=(0.45, 0.45, 0.5, 1),
+            size_hint=(None, None),
+            width=Window.width,
+            height=dp(44),
+            padding=[dp(6), dp(2), dp(8), dp(2)]
+        )
+        meta_inner = BoxLayout(orientation="horizontal", spacing=dp(6))
+
+        self.btn_edit_name = Button(
+            text="Name:",
+            size_hint_x=None,
+            width=dp(82),
+            font_size="14.5sp",
+            bold=True,
+            color=(1, 1, 1, 1),
+            background_color=(0.28, 0.28, 0.30, 1),
+            background_normal=""
+        )
+        self.btn_edit_name.bind(on_release=self.open_name_popup)
+
+        self.lbl_name_val = Label(
+            text=self.name_value.strip(),
+            size_hint_x=None,
+            width=dp(170),
+            font_size="16sp",
+            bold=True,
+            color=(1, 1, 1, 1),
+            halign="left",
+            valign="middle"
+        )
+        self.lbl_name_val.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        self.lbl_datetime = Label(
+            text=self.last_timestamp,
+            font_size="17.5sp",
+            bold=True,
+            color=(1, 0.92, 0.55, 1),
+            halign="right",
+            valign="middle"
+        )
+        self.lbl_datetime.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        meta_inner.add_widget(self.btn_edit_name)
+        meta_inner.add_widget(self.lbl_name_val)
+        meta_inner.add_widget(self.lbl_datetime)
+        self.meta_bar.add_widget(meta_inner)
+        self.root_box.add_widget(self.meta_bar)
+
+        scroll = ScrollView(do_scroll_x=False, do_scroll_y=True)
+        self.table_container = BoxLayout(
+            orientation="vertical",
+            size_hint=(None, None),
+            width=Window.width,
+            spacing=0
+        )
+        self.table_container.bind(minimum_height=self.table_container.setter("height"))
+
+        self.header_grid = GridLayout(
+            cols=5,
+            size_hint=(None, None),
+            width=Window.width,
+            height=dp(54)
+        )
+        header_colors = [
+            (0.34, 0.20, 0.10, 1),
+            (0.14, 0.36, 0.20, 1),
+            (0.14, 0.24, 0.40, 1),
+            (0.26, 0.26, 0.28, 1),
+            (0.55, 0.22, 0.22, 1),
+        ]
+        for idx, h_text in enumerate(self.headers):
+            h_cell = BorderedCell(
+                bg_color=header_colors[idx],
+                size_hint=(None, 1),
+                width=dp(100)
+            )
+            lbl = Label(text=h_text, font_size="16.5sp", bold=True, color=(1, 1, 1, 1))
+            h_cell.add_widget(lbl)
+            self.header_grid.add_widget(h_cell)
+            self.header_cells.append(h_cell)
+            self.header_labels.append(lbl)
+
+        self.table_container.add_widget(self.header_grid)
+
+        for r_name in self.row_names:
+            row_grid = GridLayout(
+                cols=5,
+                size_hint=(None, None),
+                width=Window.width,
+                height=dp(84)
+            )
+            self.row_grids[r_name] = row_grid
+
+            name_cell = BorderedCell(
+                bg_color=(0.12, 0.12, 0.12, 1),
+                size_hint=(None, 1),
+                width=dp(100)
+            )
+            self.name_cells[r_name] = name_cell
+
+            top_line, bottom_line = self.row_display_lines.get(r_name, (r_name, ""))
+            name_box = BoxLayout(orientation="vertical", padding=dp(3), spacing=0)
+            top_lbl = Label(
+                text=top_line,
+                font_size="23sp",
+                bold=True,
+                color=(1, 0.85, 0.3, 1),
+                halign="center",
+                valign="middle"
+            )
+            bottom_lbl = Label(
+                text=bottom_line,
+                font_size="19sp",
+                bold=True,
+                color=(1, 0.85, 0.3, 1),
+                halign="center",
+                valign="middle"
+            )
+            self.top_name_labels[r_name] = top_lbl
+            self.bottom_name_labels[r_name] = bottom_lbl
+
+            name_box.add_widget(top_lbl)
+            name_box.add_widget(bottom_lbl)
+            name_cell.add_widget(name_box)
+            row_grid.add_widget(name_cell)
+
+            self.inputs[r_name] = {}
+            self.add_buttons[r_name] = {}
+            self.total_buttons[r_name] = {}
+            self.data_cells[r_name] = {}
+
+            for c_key in self.col_keys:
+                cell = BorderedCell(
+                    bg_color=(0.07, 0.07, 0.07, 1),
+                    size_hint=(None, 1),
+                    width=dp(120)
+                )
+                self.data_cells[r_name][c_key] = cell
+
+                cell_box = BoxLayout(orientation="vertical", padding=dp(4), spacing=dp(4))
+
+                initial_val = self.totals[r_name][c_key]
+                sum_btn = LongPressButton(
+                    text=str(initial_val),
+                    font_size="25sp",
+                    bold=True,
+                    color=self._get_total_color(initial_val),
+                    background_color=(0, 0, 0, 0),
+                    background_normal="",
+                    size_hint_y=0.54,
+                    on_long_press=lambda r=r_name, c=c_key: self.open_cell_correction_menu(r, c)
+                )
+
+                input_row = BoxLayout(orientation="horizontal", spacing=dp(4), size_hint_y=0.46)
+                txt_in = TextInput(
+                    text="",
+                    hint_text="+0",
+                    multiline=False,
+                    input_filter="int",
+                    font_size="16.5sp",
+                    halign="center",
+                    background_color=(0.18, 0.18, 0.18, 1),
+                    foreground_color=(1, 1, 1, 1),
+                    cursor_color=(0.3, 1, 0.5, 1)
+                )
+                txt_in.bind(on_text_validate=lambda inst, r=r_name, c=c_key: self.add_value(r, c))
+
+                btn_add = Button(
+                    text="+",
+                    size_hint_x=None,
+                    width=dp(44),
+                    font_size="21sp",
+                    bold=True,
+                    background_color=(0.15, 0.55, 0.25, 1),
+                    background_normal=""
+                )
+                btn_add.bind(on_release=lambda inst, r=r_name, c=c_key: self.add_value(r, c))
+
+                input_row.add_widget(txt_in)
+                input_row.add_widget(btn_add)
+
+                cell_box.add_widget(sum_btn)
+                cell_box.add_widget(input_row)
+                cell.add_widget(cell_box)
+                row_grid.add_widget(cell)
+
+                self.inputs[r_name][c_key] = txt_in
+                self.add_buttons[r_name][c_key] = btn_add
+                self.total_buttons[r_name][c_key] = sum_btn
+
+            self.table_container.add_widget(row_grid)
+
+        scroll.add_widget(self.table_container)
+        self.root_box.add_widget(scroll)
+
+        self.bottom_bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(56), spacing=dp(6))
+
+        self.btn_report = Button(
+            text="REPORT",
+            size_hint_x=0.45,
+            font_size="17.5sp",
+            bold=True,
+            background_color=(0.14, 0.52, 0.28, 1),
+            background_normal=""
+        )
+        self.btn_report.bind(on_release=self.open_manager_report_popup)
+
+        self.btn_reset_all = LongPressButton(
+            text="RESET ALL",
+            size_hint_x=0.55,
+            font_size="18sp",
+            bold=True,
+            background_color=(0.75, 0.15, 0.15, 1),
+            background_normal="",
+            hold_duration=0.7,
+            on_long_press=self.confirm_reset_all
+        )
+
+        self.bottom_bar.add_widget(self.btn_report)
+        self.bottom_bar.add_widget(self.btn_reset_all)
+        self.root_box.add_widget(self.bottom_bar)
+
+        Window.bind(size=self._apply_tab_a8_layout)
+        Clock.schedule_once(self._apply_tab_a8_layout, 0)
+
+        return self.root_box
+
+    def on_stop(self):
+        self._save_state()
+
+    def open_name_popup(self, instance):
+        content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(12))
+        lbl = Label(
+            text="Name:",
+            font_size="18sp",
+            bold=True,
+            color=(0.4, 0.9, 1, 1),
+            size_hint_y=None,
+            height=dp(32)
+        )
+        name_input = TextInput(
+            text=self.name_value,
+            hint_text="Enter or change name...",
+            multiline=False,
+            font_size="18sp",
+            halign="center",
+            size_hint_y=None,
+            height=dp(50)
+        )
+        btns = BoxLayout(orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(48))
+        btn_cancel = Button(text="Cancel", bold=True, background_color=(0.38, 0.38, 0.38, 1), background_normal="")
+        btn_save = Button(text="Save", bold=True, background_color=(0.15, 0.6, 0.25, 1), background_normal="")
+        btns.add_widget(btn_cancel)
+        btns.add_widget(btn_save)
+
+        content.add_widget(lbl)
+        content.add_widget(name_input)
+        content.add_widget(btns)
+
+        popup = Popup(
+            title="Name:",
+            content=content,
+            size_hint=(0.72 if self._is_tab_a8() else 0.82, 0.36),
+            auto_dismiss=True
+        )
+
+        def save_name(inst):
+            self.name_value = name_input.text.strip()
+            self.last_timestamp = self._now_de_str()
+            self._refresh_meta_bar()
+            self._save_state()
+            popup.dismiss()
+
+        name_input.bind(on_text_validate=save_name)
+        btn_save.bind(on_release=save_name)
+        btn_cancel.bind(on_release=popup.dismiss)
+        popup.open()
+
+    def _build_balanced_rows_and_headers(self):
+        col_headers = ["Size", "Credo Boxen", "T'cs-S4", "T'cs-20M", "T'cs-S22"]
+        rows_data = [
+            [r] + [str(self.totals[r][c]) for c in self.col_keys]
+            for r in self.row_names
+        ]
+        return col_headers, rows_data
+
+    def _notify_android_media_scanner(self, file_path):
+        if platform == "android" and file_path and os.path.exists(file_path):
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                MediaScannerConnection = autoclass("android.media.MediaScannerConnection")
+                MediaScannerConnection.scanFile(
+                    PythonActivity.mActivity,
+                    [file_path],
+                    ["image/png"],
+                    None
+                )
+            except Exception:
+                pass
+
+    def _get_save_candidates(self, shot_name):
+        dirs = [
+            APP_DIR,
+            "/sdcard/Pictures/MARKEN",
+            "/storage/emulated/0/Pictures/MARKEN",
+            "/sdcard/Download",
+            "/storage/emulated/0/Download",
+        ]
+        if platform == "android":
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                ext_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+                if ext_dir is not None:
+                    dirs.insert(1, os.path.join(ext_dir.getAbsolutePath(), "MARKEN"))
+            except Exception:
+                pass
+        return [os.path.join(d, shot_name) for d in dirs]
+
+    def _save_black_table_image(self, target_widget):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        shot_name = f"marken_table_{stamp}.png"
+        primary_path = os.path.join(APP_DIR, shot_name)
+        exported_ok = False
+
+        if target_widget is not None:
+            try:
+                target_widget.export_to_png(primary_path)
+                exported_ok = os.path.exists(primary_path) and os.path.getsize(primary_path) > 0
+            except Exception:
+                exported_ok = False
+
+        if not exported_ok:
+            try:
+                shot_res = Window.screenshot(name=primary_path)
+                if shot_res and os.path.exists(shot_res):
+                    primary_path = shot_res
+                    exported_ok = os.path.getsize(primary_path) > 0
+            except Exception:
+                exported_ok = False
+
+        if not exported_ok or not os.path.exists(primary_path):
+            return None
+
+        best_path = primary_path
+        for candidate in self._get_save_candidates(shot_name):
+            try:
+                os.makedirs(os.path.dirname(candidate), exist_ok=True)
+                if os.path.abspath(candidate) != os.path.abspath(primary_path):
+                    shutil.copy2(primary_path, candidate)
+                if os.path.exists(candidate):
+                    self._notify_android_media_scanner(candidate)
+                    if "/sdcard/" in candidate or "/storage/emulated/0/" in candidate:
+                        best_path = candidate
+            except OSError:
+                continue
+
+        self._notify_android_media_scanner(primary_path)
+        return best_path
+
+    def _open_whatsapp_app(self):
+        if platform == "android":
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+                Intent = autoclass("android.content.Intent")
+                Uri = autoclass("android.net.Uri")
+                pm = PythonActivity.mActivity.getPackageManager()
+
+                for pkg in ("com.whatsapp", "com.whatsapp.w4b"):
+                    launch_intent = pm.getLaunchIntentForPackage(pkg)
+                    if launch_intent is not None:
+                        launch_intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        PythonActivity.mActivity.startActivity(launch_intent)
+                        return
+
+                view_intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/"))
+                view_intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                PythonActivity.mActivity.startActivity(view_intent)
+                return
+            except Exception:
+                pass
+
+        for url in ("https://wa.me/", "whatsapp://"):
+            try:
+                if webbrowser.open(url):
+                    return
+            except Exception:
+                continue
+
+    def _make_fitted_cell_label(self, text, font_size="12.5sp", color=(1, 1, 1, 1), halign="center", pad_x=dp(1)):
+        lbl = Label(
+            text=text,
+            font_size=font_size,
+            bold=True,
+            color=color,
+            halign=halign,
+            valign="middle",
+            padding=(pad_x, dp(1))
+        )
+        lbl.bind(size=lambda inst, val: setattr(inst, "text_size", (max(val[0] - (pad_x * 2), dp(10)), val[1])))
+        return lbl
+
+    def open_manager_report_popup(self, instance):
+        now_stamp = self._now_de_str()
+        self.last_timestamp = now_stamp
+        self._refresh_meta_bar()
+        self._save_state()
+
+        name_str = self.name_value.strip() if self.name_value.strip() else "-"
+        col_headers, rows_data = self._build_balanced_rows_and_headers()
+        col_widths = [0.27, 0.1825, 0.1825, 0.1825, 0.1825]
+
+        content = BoxLayout(orientation="vertical", padding=dp(10), spacing=dp(8))
+
+        report_card = BoxLayout(orientation="vertical", padding=dp(6), spacing=dp(6))
+        with report_card.canvas.before:
+            Color(0.05, 0.05, 0.06, 1)
+            card_bg = Rectangle(pos=report_card.pos, size=report_card.size)
+        report_card.bind(
+            pos=lambda inst, val: setattr(card_bg, "pos", val),
+            size=lambda inst, val: setattr(card_bg, "size", val)
+        )
+
+        top_info = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(58), spacing=dp(2))
+        lbl_name_rep = Label(
+            text=f"Name: {name_str}",
+            font_size="18sp",
+            bold=True,
+            color=(0.4, 0.9, 1, 1),
+            halign="left",
+            valign="middle"
+        )
+        lbl_name_rep.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        lbl_date_big = Label(
+            text=now_stamp,
+            font_size="22sp",
+            bold=True,
+            color=(1, 0.9, 0.4, 1),
+            halign="left",
+            valign="middle"
+        )
+        lbl_date_big.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        top_info.add_widget(lbl_name_rep)
+        top_info.add_widget(lbl_date_big)
+
+        grid_box = BoxLayout(orientation="vertical", spacing=0)
+
+        h_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(42), spacing=0)
+        h_colors = [
+            (0.34, 0.20, 0.10, 1),
+            (0.14, 0.36, 0.20, 1),
+            (0.14, 0.24, 0.40, 1),
+            (0.26, 0.26, 0.28, 1),
+            (0.55, 0.22, 0.22, 1),
+        ]
+        for idx, h_txt in enumerate(col_headers):
+            hc = BorderedCell(bg_color=h_colors[idx], size_hint_x=col_widths[idx])
+            hc.add_widget(self._make_fitted_cell_label(h_txt, font_size="12.5sp", color=(1, 1, 1, 1)))
+            h_row.add_widget(hc)
+        grid_box.add_widget(h_row)
+
+        rows_container = BoxLayout(orientation="vertical", spacing=0)
+        for r_cells in rows_data:
+            r_line = BoxLayout(orientation="horizontal", spacing=0)
+            for c_idx, cell_txt in enumerate(r_cells):
+                is_first = (c_idx == 0)
+                bg = (0.12, 0.12, 0.12, 1) if is_first else (0.07, 0.07, 0.07, 1)
+                rc = BorderedCell(bg_color=bg, size_hint_x=col_widths[c_idx])
+                num_val = int(cell_txt) if (not is_first and cell_txt.isdigit()) else 0
+                txt_color = (1, 0.85, 0.3, 1) if is_first else (COLOR_POSITIVE if num_val >= 1 else COLOR_ZERO)
+                rc.add_widget(self._make_fitted_cell_label(
+                    cell_txt,
+                    font_size="26sp" if is_first else "22sp",
+                    color=txt_color,
+                    pad_x=dp(1)
+                ))
+                r_line.add_widget(rc)
+            rows_container.add_widget(r_line)
+        grid_box.add_widget(rows_container)
+
+        report_card.add_widget(top_info)
+        report_card.add_widget(grid_box)
+
+        status_lbl = Label(
+            text="",
+            font_size="18sp",
+            bold=True,
+            color=(0.3, 1, 0.5, 1),
+            size_hint_y=None,
+            height=dp(24),
+            halign="center",
+            valign="middle"
+        )
+        status_lbl.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+
+        actions = BoxLayout(orientation="horizontal", spacing=dp(8), size_hint_y=None, height=dp(50))
+        btn_save_img = Button(
+            text="Save Table",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.2, 0.45, 0.75, 1),
+            background_normal=""
+        )
+        btn_open_wa = Button(
+            text="WhatsApp",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.12, 0.58, 0.28, 1),
+            background_normal=""
+        )
+        btn_close = Button(
+            text="Close",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.38, 0.38, 0.38, 1),
+            background_normal=""
+        )
+
+        actions.add_widget(btn_save_img)
+        actions.add_widget(btn_open_wa)
+        actions.add_widget(btn_close)
+
+        content.add_widget(report_card)
+        content.add_widget(status_lbl)
+        content.add_widget(actions)
+
+        popup = Popup(
+            title="Manager Report",
+            content=content,
+            size_hint=(0.94 if self._is_tab_a8() else 0.98, 0.90),
+            auto_dismiss=True
+        )
+
+        def do_save_table(inst):
+            saved_path = self._save_black_table_image(report_card)
+            if saved_path:
+                status_lbl.color = (0.3, 1, 0.5, 1)
+                status_lbl.text = f"Saved: {os.path.basename(saved_path)}"
+                btn_save_img.text = "Saved!"
+            else:
+                status_lbl.color = (1, 0.45, 0.45, 1)
+                status_lbl.text = "Save failed - check storage permissions"
+
+        def do_open_whatsapp(inst):
+            self._open_whatsapp_app()
+
+        btn_save_img.bind(on_release=do_save_table)
+        btn_open_wa.bind(on_release=do_open_whatsapp)
+        btn_close.bind(on_release=popup.dismiss)
+        popup.open()
+
+    def add_value(self, row_name, col_key):
+        txt_box = self.inputs[row_name][col_key]
+        raw_text = txt_box.text.strip()
+        if not raw_text:
+            return
+        try:
+            added_val = int(raw_text)
+        except ValueError:
+            txt_box.text = ""
+            return
+
+        self.totals[row_name][col_key] += added_val
+        self.history[row_name][col_key].append(added_val)
+        self.last_timestamp = self._now_de_str()
+        self._refresh_meta_bar()
+        self._update_total_button(row_name, col_key)
+        txt_box.text = ""
+        self._save_state()
+
+    def open_cell_correction_menu(self, row_name, col_key):
+        current_val = self.totals[row_name][col_key]
+        has_history = len(self.history[row_name][col_key]) > 0
+
+        content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
+        title_lbl = Label(
+            text=f"{row_name} | {col_key.upper()} ({current_val})",
+            font_size="18sp",
+            bold=True,
+            color=(0.35, 0.9, 1, 1),
+            size_hint_y=None,
+            height=dp(36)
+        )
+
+        btn_undo = Button(
+            text="Undo Last (<-)" if has_history else "Undo Last (Empty)",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.65, 0.45, 0.1, 1) if has_history else (0.25, 0.25, 0.25, 1),
+            background_normal="",
+            size_hint_y=None,
+            height=dp(50)
+        )
+
+        btn_edit = Button(
+            text="Edit Total (Set Value)",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.2, 0.45, 0.75, 1),
+            background_normal="",
+            size_hint_y=None,
+            height=dp(50)
+        )
+
+        btn_clear_cell = Button(
+            text="Set to 0",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.7, 0.2, 0.2, 1),
+            background_normal="",
+            size_hint_y=None,
+            height=dp(50)
+        )
+
+        btn_cancel = Button(
+            text="Cancel",
+            bold=True,
+            font_size="18sp",
+            background_color=(0.35, 0.35, 0.35, 1),
+            background_normal="",
+            size_hint_y=None,
+            height=dp(48)
+        )
+
+        content.add_widget(title_lbl)
+        content.add_widget(btn_undo)
+        content.add_widget(btn_edit)
+        content.add_widget(btn_clear_cell)
+        content.add_widget(btn_cancel)
+
+        popup = Popup(
+            title="",
+            content=content,
+            size_hint=(0.75 if self._is_tab_a8() else 0.82, 0.52),
+            auto_dismiss=True,
+            separator_height=0
+        )
+
+        def do_undo(inst):
+            if has_history:
+                last_val = self.history[row_name][col_key].pop()
+                self.totals[row_name][col_key] = max(0, self.totals[row_name][col_key] - last_val)
+                self.last_timestamp = self._now_de_str()
+                self._refresh_meta_bar()
+                self._update_total_button(row_name, col_key)
+                self._save_state()
+            popup.dismiss()
+
+        def do_edit(inst):
+            popup.dismiss()
+            self.open_edit_total_popup(row_name, col_key)
+
+        def do_clear_cell(inst):
+            self.totals[row_name][col_key] = 0
+            self.history[row_name][col_key].clear()
+            self.last_timestamp = self._now_de_str()
+            self._refresh_meta_bar()
+            self._update_total_button(row_name, col_key)
+            self._save_state()
+            popup.dismiss()
+
+        btn_undo.bind(on_release=do_undo)
+        btn_edit.bind(on_release=do_edit)
+        btn_clear_cell.bind(on_release=do_clear_cell)
+        btn_cancel.bind(on_release=popup.dismiss)
+        popup.open()
+
+    def open_edit_total_popup(self, row_name, col_key):
+        current_val = self.totals[row_name][col_key]
+        content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(12))
+
+        lbl = Label(
+            text=f"{row_name} | {col_key.upper()}",
+            font_size="18sp",
+            bold=True,
+            color=(0.4, 0.85, 1, 1)
+        )
+        edit_input = TextInput(
+            text=str(current_val),
+            multiline=False,
+            input_filter="int",
+            font_size="20sp",
+            halign="center",
+            size_hint_y=None,
+            height=dp(52)
+        )
+
+        btns_row = BoxLayout(orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(50))
+        btn_cancel = Button(text="Cancel", bold=True, background_color=(0.4, 0.4, 0.4, 1), background_normal="")
+        btn_save = Button(text="Save", bold=True, background_color=(0.15, 0.6, 0.25, 1), background_normal="")
+        btns_row.add_widget(btn_cancel)
+        btns_row.add_widget(btn_save)
+
+        content.add_widget(lbl)
+        content.add_widget(edit_input)
+        content.add_widget(btns_row)
+
+        popup = Popup(
+            title="Edit Total",
+            content=content,
+            size_hint=(0.72 if self._is_tab_a8() else 0.8, 0.38),
+            auto_dismiss=True
+        )
+
+        def save_new_total(inst):
+            txt = edit_input.text.strip()
+            new_num = int(txt) if txt else 0
+            new_num = max(0, new_num)
+            self.totals[row_name][col_key] = new_num
+            self.history[row_name][col_key] = [new_num] if new_num > 0 else []
+            self.last_timestamp = self._now_de_str()
+            self._refresh_meta_bar()
+            self._update_total_button(row_name, col_key)
+            self._save_state()
+            popup.dismiss()
+
+        edit_input.bind(on_text_validate=save_new_total)
+        btn_save.bind(on_release=save_new_total)
+        btn_cancel.bind(on_release=popup.dismiss)
+        popup.open()
+
+    def confirm_reset_all(self):
+        content = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(12))
+        lbl = Label(
+            text="Reset all values to 0?",
+            font_size="18sp",
+            bold=True,
+            color=(1, 0.8, 0.3, 1)
+        )
+        btns = BoxLayout(orientation="horizontal", spacing=dp(10), size_hint_y=None, height=dp(48))
+        btn_cancel = Button(text="Cancel", bold=True, background_color=(0.35, 0.35, 0.35, 1), background_normal="")
+        btn_yes = Button(text="Reset", bold=True, background_color=(0.75, 0.15, 0.15, 1), background_normal="")
+        btns.add_widget(btn_cancel)
+        btns.add_widget(btn_yes)
+        content.add_widget(lbl)
+        content.add_widget(btns)
+
+        popup = Popup(
+            title="Confirm Reset",
+            content=content,
+            size_hint=(0.68 if self._is_tab_a8() else 0.78, 0.32),
+            auto_dismiss=True
+        )
+        btn_cancel.bind(on_release=popup.dismiss)
+        btn_yes.bind(on_release=lambda inst: (self.reset_all_values(), popup.dismiss()))
+        popup.open()
+
+    def reset_all_values(self):
+        for r_name in self.row_names:
+            for c_key in self.col_keys:
+                self.totals[r_name][c_key] = 0
+                if r_name in self.history and c_key in self.history[r_name]:
+                    self.history[r_name][c_key].clear()
+                if r_name in self.total_buttons and c_key in self.total_buttons[r_name]:
+                    btn = self.total_buttons[r_name][c_key]
+                    btn.text = "0"
+                    btn.color = COLOR_ZERO
+                if r_name in self.inputs and c_key in self.inputs[r_name]:
+                    self.inputs[r_name][c_key].text = ""
+        self.last_timestamp = self._now_de_str()
+        self._refresh_meta_bar()
+        self._save_state()
+
+
+if __name__ == "__main__":
+    AutoSumTableApp().run() 
